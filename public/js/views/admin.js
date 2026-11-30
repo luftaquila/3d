@@ -757,6 +757,17 @@ function renderQuoteCalc(q) {
             <select class="sms-tpl-select" data-qid="${q.id}"></select>
           </div>
         </div>
+        <div class="sms-pickup-time-field" hidden>
+          <label>예상 시간 입력 방식
+            <select class="sms-eta-mode">
+              <option value="auto">프린터 완료 시간 자동 계산</option>
+              <option value="manual">예상 수령 가능 시간 직접 입력</option>
+            </select>
+          </label>
+          <label class="sms-pickup-time-label" hidden>예상 수령 가능 시간
+            <input type="text" class="sms-pickup-time" placeholder="예: 12월 1일 오후 6시" autocomplete="off">
+          </label>
+        </div>
         <textarea class="sms-text" data-qid="${q.id}" rows="5" placeholder="고객에게 보낼 내용" style="margin-top:4px;"></textarea>
         <div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
           <span class="muted small sms-count" data-qid="${q.id}"></span>
@@ -999,7 +1010,7 @@ function substitutePlaceholders(text, d) {
     .split('{filament}').join(hasNum(d.filamentM) ? String(d.filamentM) : '')
     .split('{cost}').join(hasNum(d.cost) ? fmtWon(Number(d.cost)) : '')
     .split('{discount}').join(hasNum(d.discount) ? String(d.discount) : '')
-    .split('{eta}').join(printEtaText);
+    .split('{eta}').join(d.eta ?? printEtaText);
 }
 
 function readCalcInputs(calcEl) {
@@ -1020,6 +1031,10 @@ function wireQuoteCalc(q) {
   const smsText = calcEl.querySelector('.sms-text');
   const channelEl = calcEl.querySelector('.sms-channel');
   const selectEl = calcEl.querySelector('.sms-tpl-select');
+  const pickupTimeField = calcEl.querySelector('.sms-pickup-time-field');
+  const pickupTimeEl = calcEl.querySelector('.sms-pickup-time');
+  const pickupTimeLabel = calcEl.querySelector('.sms-pickup-time-label');
+  const etaModeEl = calcEl.querySelector('.sms-eta-mode');
   const mEl = calcEl.querySelector('[data-calc="filamentM"]');
   const costEl = calcEl.querySelector('[data-calc="cost"]');
   const discountEl = calcEl.querySelector('[data-calc="discount"]');
@@ -1077,19 +1092,26 @@ function wireQuoteCalc(q) {
   // Body reflects the selected template, substituted with calc values.
   function refreshSms() {
     const tpl = selectedId ? currentSet().map[selectedId] : null;
+    pickupTimeField.hidden = !tpl?.content.includes('{eta}');
+    pickupTimeLabel.hidden = etaModeEl.value !== 'manual';
     if (tpl) {
-      smsText.value = substitutePlaceholders(tpl.content, { name: q.name, ...readCalcInputs(calcEl) });
+      smsText.value = substitutePlaceholders(tpl.content, {
+        name: q.name, ...readCalcInputs(calcEl),
+        eta: etaModeEl.value === 'manual' ? pickupTimeEl.value.trim() : printEtaText,
+      });
     }
     refreshCount();
   }
   channelEl.addEventListener('change', async () => {
     channel = channelEl.value;
+    etaModeEl.value = 'auto';
     populateTemplates();
     await refreshPrintEta(selectedId ? currentSet().map[selectedId]?.content : '');
     refreshSms();
   });
   selectEl.addEventListener('change', async () => {
     selectedId = selectEl.value;
+    etaModeEl.value = 'auto';
     await refreshPrintEta(currentSet().map[selectedId]?.content);
     refreshSms();
   });
@@ -1118,6 +1140,14 @@ function wireQuoteCalc(q) {
   // 코멘트 편집 → 본문 {comment} 라이브 재치환. 알림톡은 본문이 read-only라 이
   // 재치환이 유일한 반영 경로(예: 출력 불가 사유). 없으면 사유가 빈칸으로 발송됨.
   commentEl?.addEventListener('input', refreshSms);
+  pickupTimeEl.addEventListener('input', refreshSms);
+  etaModeEl.addEventListener('change', async () => {
+    if (etaModeEl.value === 'auto') {
+      await refreshPrintEta(selectedId ? currentSet().map[selectedId]?.content : '');
+    }
+    refreshSms();
+    if (etaModeEl.value === 'manual') pickupTimeEl.focus();
+  });
   smsText.addEventListener('input', refreshCount);
 
   refreshSms(); // initial SMS body from rendered values (don't overwrite stored final)
@@ -1137,6 +1167,10 @@ function wireQuoteCalc(q) {
 
   calcEl.querySelector('.sms-send')?.addEventListener('click', async (e) => {
     const tpl = selectedId ? currentSet().map[selectedId] : null;
+    if (tpl?.content.includes('{eta}') && etaModeEl.value === 'manual' && !pickupTimeEl.value.trim()) {
+      pickupTimeEl.focus();
+      return toast('예상 수령 가능 시간을 입력해주세요.', 'error');
+    }
     const message = smsText.value.trim();
     if (!message) return toast('메시지를 입력해주세요.', 'error');
     if (channel === 'alimtalk' && !(tpl && tpl.code)) return toast('알림톡 템플릿을 선택해주세요.', 'error');
