@@ -46,7 +46,7 @@
     "seam_position": "back",
     "skeleton_infill_density": "5%",
     "skin_infill_density": "5%",
-    "sparse_infill_density": "5%",
+    "sparse_infill_density": "10%",
     "sparse_infill_pattern": "adaptivecubic",
     "support_on_build_plate_only": "1",
     "support_remove_small_overhang": "0",

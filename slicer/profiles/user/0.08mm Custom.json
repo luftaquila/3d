@@ -59,7 +59,7 @@
     "seam_position": "back",
     "skeleton_infill_density": "5%",
     "skin_infill_density": "5%",
-    "sparse_infill_density": "5%",
+    "sparse_infill_density": "10%",
     "sparse_infill_speed": [
         "270",
         "nil"
