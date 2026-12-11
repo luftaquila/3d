@@ -130,9 +130,15 @@ async function build() {
     },
   });
 
+  // Paths the client router draws (public/js/app.js route()). Any other path still gets
+  // the page, which shows its own 404, but with a 404 status so crawlers do not index
+  // every unknown URL as a copy of the home page.
+  const clientRoute = /^\/(quote|live|my|admin)/;
+
   app.setNotFoundHandler((req, reply) => {
     if (req.method === 'GET' && !req.url.startsWith('/api/') && !req.url.startsWith('/uploads/') && !req.url.startsWith('/thumbs/') && !req.url.startsWith('/camera/')) {
       reply.type('text/html; charset=utf-8');
+      if (!clientRoute.test(req.url)) reply.code(404);
       return renderIndex();
     }
     return reply.code(404).send({ error: 'not found' });
