@@ -389,7 +389,7 @@ export default async function quoteRoutes(app) {
             return sendAlimtalk(req.log, { to: phone, templateCode: code, content, buttons: tpl.buttons || [] })
               .then((result) => recordSmsLog(db, {
                 quoteId, name, phone, kind: '견적 접수',
-                msgType: '알림톡', subject: null, content, ok: result.ok, statusCode: result.status,
+                msgType: '알림톡', result,
               }));
           }).catch(() => {});
         }
@@ -399,8 +399,7 @@ export default async function quoteRoutes(app) {
           sendSms(req.log, { to: phone, content: tpl })
             .then((result) => recordSmsLog(db, {
               quoteId, name, phone, kind: '견적 접수',
-              msgType: smsByteLength(tpl) > 90 ? 'LMS' : 'SMS',
-              subject: null, content: tpl, ok: result.ok, statusCode: result.status,
+              msgType: smsByteLength(tpl) > 90 ? 'LMS' : 'SMS', result,
             }))
             .catch(() => {});
         }

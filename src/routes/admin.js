@@ -9,6 +9,8 @@ import { isUlid, maskPhone } from '../log-utils.js';
 import { sendSms, sensConfigured, smsByteLength } from '../sens.js';
 import { sendAlimtalk, alimtalkConfigured, getAlimtalkTemplates } from '../alimtalk.js';
 import { enqueuePlate, enqueueSlices, removeSlices, slicerConfigured, slicesDir } from '../slicer.js';
+import { lookupMessage, SENS_RETENTION_MS } from '../sens-history.js';
+import { formatPhone, validPhone } from '../../public/js/phone.js';
 import { printerConfigured, printerStatus, sendToPrinter } from '../printer.js';
 
 // Artifacts the slicer worker writes per file (see slicer/pipeline.py).
@@ -98,6 +100,7 @@ export default async function adminRoutes(app) {
              q.plate_json AS plateJson, q.plate_error AS plateError, q.plate_layout AS plateLayout,
              q.plate_print_sent_at AS platePrintSentAt, q.plate_print_sent_json AS platePrintSentJson,
              q.plate_settings AS plateSettings,
+             (SELECT COUNT(*) FROM sms_log l WHERE l.quote_id = q.id) AS messageCount,
              NOT EXISTS (SELECT 1 FROM quotes q2 WHERE q2.user_id = q.user_id AND q2.created_at < q.created_at) AS isFirst,
              COALESCE(u.withdrawn_email, u.email) AS userEmail,
              u.name AS userName,
@@ -152,6 +155,7 @@ export default async function adminRoutes(app) {
         discount: q.discount,
         finalCost: q.finalCost,
         actualRevenue: q.actualRevenue,
+        messageCount: q.messageCount,
         plate: plateView(q),
         comment: q.comment,
         files: files.filter((f) => f.quoteId === q.id).map((f) => ({
@@ -242,6 +246,20 @@ export default async function adminRoutes(app) {
     return { ok: true };
   });
 
+  // Correct the contact number the customer entered.
+  app.put('/api/admin/quotes/:id/phone', {
+    preHandler: [requireAdmin, requireCsrfHeader],
+  }, async (req, reply) => {
+    const { id } = req.params;
+    if (!isUlid(id)) return reply.code(400).send({ error: 'invalid id' });
+    if (!validPhone(req.body?.phone)) return reply.code(400).send({ error: '휴대폰 번호 형식이 올바르지 않습니다.' });
+    const phone = formatPhone(req.body.phone);
+    const db = openDatabase();
+    const res = db.prepare('UPDATE quotes SET phone = ? WHERE id = ?').run(phone, id);
+    if (res.changes === 0) return reply.code(404).send({ error: 'not found' });
+    return { phone };
+  });
+
   // Confirm the sale with the amount actually received; amount null undoes it.
   app.put('/api/admin/quotes/:id/revenue', {
     preHandler: [requireAdmin, requireCsrfHeader],
@@ -298,7 +316,7 @@ export default async function adminRoutes(app) {
     }
     recordSmsLog(db, {
       quoteId: id, name: quote.name, phone: quote.phone, kind,
-      msgType, subject: null, content: message, ok: result.ok, statusCode: result.status,
+      msgType, result,
     });
     if (!result.ok) {
       req.log.warn({ quoteId: id, phone: maskPhone(quote.phone), channel, status: result.status }, 'admin message send failed');
@@ -308,18 +326,36 @@ export default async function adminRoutes(app) {
     return { ok: true };
   });
 
-  // Admin SMS send log + simple stats (admin-only; stores full detail).
-  app.get('/api/admin/sms-log', { preHandler: requireAdmin }, async () => {
+  // Admin send log + simple stats, or one quote's messages with ?quoteId=.
+  // Bodies are read one by one from the route below.
+  app.get('/api/admin/sms-log', { preHandler: requireAdmin }, async (req) => {
     const db = openDatabase();
+    const quoteId = typeof req.query?.quoteId === 'string' ? req.query.quoteId : null;
     const entries = db.prepare(`
       SELECT id, quote_id AS quoteId, name, phone, kind, msg_type AS msgType,
-             subject, content, ok, status_code AS statusCode, created_at AS createdAt
-      FROM sms_log ORDER BY created_at DESC LIMIT 200
-    `).all().map((r) => ({ ...r, ok: !!r.ok }));
+             ok, status_code AS statusCode, created_at AS createdAt
+      FROM sms_log WHERE ? IS NULL OR quote_id = ? ORDER BY created_at DESC LIMIT 200
+    `).all(quoteId, quoteId).map((r) => ({ ...r, ok: !!r.ok }));
+    if (quoteId) return { entries };
     const agg = db.prepare('SELECT COUNT(*) AS total, COALESCE(SUM(ok), 0) AS ok FROM sms_log').get();
     const total = agg.total ?? 0;
     const ok = agg.ok ?? 0;
     return { stats: { total, ok, fail: total - ok }, entries };
+  });
+
+  // Body and delivery result of one sent message, read from SENS. Older rows may
+  // still hold a stored body, shown when SENS no longer has the message.
+  app.get('/api/admin/sms-log/:id', { preHandler: requireAdmin }, async (req, reply) => {
+    const { id } = req.params;
+    if (!isUlid(id)) return reply.code(400).send({ error: 'invalid id' });
+    const row = openDatabase().prepare(`
+      SELECT phone, msg_type AS msgType, content, request_id AS requestId, created_at AS createdAt
+      FROM sms_log WHERE id = ?
+    `).get(id);
+    if (!row) return reply.code(404).send({ error: 'not found' });
+    const expired = Date.now() - row.createdAt > SENS_RETENTION_MS;
+    const found = expired ? null : await lookupMessage(req.log, row);
+    return found ?? { content: row.content, status: null, expired };
   });
 
   // Confirmed revenue per KST month the quote was received in, plus the off-site

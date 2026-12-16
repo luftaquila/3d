@@ -7,14 +7,18 @@ import { config } from './config.js';
 let db;
 
 // Append a row to sms_log. Best-effort: a logging failure must never break a send.
-export function recordSmsLog(db, { quoteId, name, phone, kind, msgType, subject, content, ok, statusCode }) {
+// result is what sendSms/sendAlimtalk returned. The body is not stored, only the
+// SENS request id to read it back with (src/sens-history.js).
+export function recordSmsLog(db, { quoteId, name, phone, kind, msgType, result }) {
   try {
+    let requestId = null;
+    try { requestId = JSON.parse(result.data).requestId ?? null; } catch { /* error text, not JSON */ }
     db.prepare(`
-      INSERT INTO sms_log (id, quote_id, name, phone, kind, msg_type, subject, content, ok, status_code, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO sms_log (id, quote_id, name, phone, kind, msg_type, ok, status_code, request_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       ulid(), quoteId ?? null, name ?? null, phone ?? null, kind ?? null,
-      msgType ?? null, subject ?? null, content ?? null, ok ? 1 : 0, statusCode ?? null, Date.now(),
+      msgType ?? null, result.ok ? 1 : 0, result.status ?? null, requestId, Date.now(),
     );
   } catch { /* ignore */ }
 }
@@ -159,6 +163,11 @@ function migrate(db) {
       'plate_error TEXT', 'plate_layout TEXT', 'plate_print_sent_at INTEGER', 'plate_print_sent_json TEXT']) {
       db.exec(`ALTER TABLE quotes ADD COLUMN ${col}`);
     }
+  }
+  // subject/content are only filled on rows from before bodies were read from SENS.
+  if (!db.prepare('PRAGMA table_info(sms_log)').all().find((c) => c.name === 'request_id')) {
+    db.exec('ALTER TABLE sms_log ADD COLUMN request_id TEXT');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_smslog_quote ON sms_log(quote_id, created_at DESC)');
   }
   const fileCols = db.prepare('PRAGMA table_info(quote_files)').all();
   if (!fileCols.find((c) => c.name === 'is_watertight')) {

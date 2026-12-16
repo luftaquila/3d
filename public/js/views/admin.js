@@ -1,6 +1,7 @@
 import { api, toast, loginRedirect, fmtBytes, fmtDate } from '../api.js';
 import { renderWarningBadge, wireWarningBadges } from '../watertight-badge.js';
 import { loadRevenue, renderRevenue } from './admin-revenue.js';
+import { showMessage, showQuoteMessages } from './admin-messages.js';
 
 export async function renderAdmin(host, state) {
   if (!state.session?.authenticated) {
@@ -343,6 +344,9 @@ async function loadSmsLog() {
         </div>`}
     `;
     document.getElementById('smslog-refresh')?.addEventListener('click', loadSmsLog);
+    body.querySelectorAll('.smslog-view').forEach((b) => {
+      b.addEventListener('click', () => showMessage(b.parentElement, b.dataset.id));
+    });
   } catch (err) {
     body.innerHTML = `<p class="error small">불러오기 실패: ${escapeHtml(err.message || String(err))}</p>`;
   }
@@ -357,7 +361,7 @@ function renderSmsLogRow(e) {
       <td>${escapeHtml(e.name || '')}</td>
       <td style="white-space:nowrap;">${escapeHtml(e.phone || '')}</td>
       <td>${e.quoteId ? '#' + escapeHtml(String(e.quoteId).slice(-8)) : ''}</td>
-      <td style="white-space:pre-wrap;max-width:280px;">${escapeHtml(e.content || '')}</td>
+      <td style="max-width:280px;">${e.ok ? `<button class="btn ghost smslog-view" data-id="${e.id}" style="padding:2px 10px;font-size:11px;">보기</button>` : ''}</td>
     </tr>
   `;
 }
@@ -717,7 +721,7 @@ function renderAdminQuote(q, fieldMap) {
           </div>
           <div class="quote-meta">
             <span>${escapeHtml(q.name)}</span>
-            <span>${escapeHtml(q.phone)}</span>
+            <span class="quote-phone" data-qid="${q.id}"></span>
             <span>${q.userName ? escapeHtml(q.userName) + ' ' : ''}(${escapeHtml(q.userEmail)})</span>
             <span>파일 ${q.files.length}개</span>
           </div>
@@ -756,8 +760,7 @@ function renderQuoteCalc(q) {
         <strong class="small">실제 매출</strong>
         <span class="tag rev-state"></span>
         <input type="number" step="1" min="0" class="rev-amount" aria-label="실제 매출 (원)">
-        <button class="btn accent rev-confirm" style="padding:4px 12px;font-size:12px;">매출 확정</button>
-        <button class="btn ghost rev-cancel" style="padding:4px 12px;font-size:12px;">확정 취소</button>
+        <button class="btn rev-toggle" style="padding:4px 12px;font-size:12px;"></button>
       </div>
       <div class="quote-sms">
         <div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
@@ -784,6 +787,10 @@ function renderQuoteCalc(q) {
           <button class="btn accent sms-send" data-qid="${q.id}" style="padding:4px 12px;font-size:12px;">전송</button>
         </div>
       </div>
+      <details class="sub-collapse quote-msgs">
+        <summary>보낸 메시지 <span class="muted small msg-count">${q.messageCount}건</span></summary>
+        <div class="msg-list"></div>
+      </details>
     </div>
   `;
 }
@@ -867,6 +874,33 @@ function wireAdminQuote(q) {
 
   wireSlice(q);
   wireQuoteCalc(q);
+  wirePhone(q);
+}
+
+// 고객이 잘못 적은 연락처를 고친다.
+function wirePhone(q) {
+  const host = document.querySelector(`.quote-phone[data-qid="${q.id}"]`);
+  if (!host) return;
+  const small = 'style="padding:2px 8px;font-size:11px;"';
+  function view() {
+    host.innerHTML = `${escapeHtml(q.phone)} <button class="btn ghost" ${small}>수정</button>`;
+    host.querySelector('button').addEventListener('click', edit);
+  }
+  function edit() {
+    host.innerHTML = `<form><input type="tel" value="${escapeAttr(q.phone)}" aria-label="연락처"> <button class="btn accent" ${small}>저장</button> <button type="button" class="btn ghost" ${small}>취소</button></form>`;
+    const input = host.querySelector('input');
+    input.focus();
+    host.querySelector('button[type="button"]').addEventListener('click', view);
+    host.querySelector('form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        ({ phone: q.phone } = await api(`/api/admin/quotes/${q.id}/phone`, { method: 'PUT', body: { phone: input.value } }));
+        toast('연락처가 저장되었습니다.', 'success');
+        view();
+      } catch (err) { toast(`저장 실패: ${err.message}`, 'error'); }
+    });
+  }
+  view();
 }
 
 async function downloadAllFiles(files) {
@@ -1035,49 +1069,50 @@ function smsCountLabel(value) {
   return `${bytes} B · ${value.length}자 · ${bytes <= 90 ? 'SMS' : 'LMS'}`;
 }
 
-// 실제 매출: '매출 확정'을 눌러야 매출로 집계된다. 확정 전에는 금액 칸이 최종 비용을
-// 따라가고(직접 고치면 멈춤), 반환하는 함수로 최종 비용이 바뀔 때마다 맞춘다.
+// 실제 매출: '매출 확정'을 눌러야 매출로 집계되고, 확정하면 금액이 잠기며 같은 버튼이
+// '확정 취소'가 된다. 확정 전에는 금액 칸이 최종 비용을 따라가고(직접 고치면 멈춤),
+// 반환하는 함수로 최종 비용이 바뀔 때마다 맞춘다.
 function wireRevenue(q, calcEl, finalEl) {
   const amountEl = calcEl.querySelector('.rev-amount');
   const stateEl = calcEl.querySelector('.rev-state');
-  const confirmBtn = calcEl.querySelector('.rev-confirm');
-  const cancelBtn = calcEl.querySelector('.rev-cancel');
+  const btn = calcEl.querySelector('.rev-toggle');
+  const isConfirmed = () => hasNum(q.actualRevenue);
   let edited = false;
 
   function sync() {
     if (!edited) amountEl.value = numVal(q.actualRevenue ?? finalEl.value);
   }
   function render() {
-    const confirmed = hasNum(q.actualRevenue);
-    stateEl.textContent = confirmed ? `${fmtWon(q.actualRevenue)}원 확정` : '미확정';
+    const confirmed = isConfirmed();
+    stateEl.textContent = confirmed ? '확정' : '미확정';
     stateEl.classList.toggle('tag-approved', confirmed);
     stateEl.classList.toggle('tag-unconfirmed', !confirmed);
-    cancelBtn.hidden = !confirmed;
+    btn.textContent = confirmed ? '확정 취소' : '매출 확정';
+    btn.classList.toggle('accent', !confirmed);
+    btn.classList.toggle('ghost', confirmed);
+    amountEl.disabled = confirmed;
     sync();
   }
-  async function save(amount, done) {
-    confirmBtn.disabled = cancelBtn.disabled = true;
+
+  amountEl.addEventListener('input', () => { edited = amountEl.value !== ''; });
+  amountEl.addEventListener('change', sync); // 비우면 기본값으로
+  btn.addEventListener('click', async () => {
+    const amount = isConfirmed() ? null : Number(amountEl.value);
+    if (amount !== null && !hasNum(amountEl.value)) { toast('실제 매출 금액을 입력해주세요.', 'error'); return; }
+    btn.disabled = true;
     try {
       await api(`/api/admin/quotes/${q.id}/revenue`, { method: 'PUT', body: { amount } });
       q.actualRevenue = amount;
       edited = false;
       render();
-      toast(done, 'success');
+      toast(amount === null ? '매출 확정을 취소했습니다.' : '매출이 확정되었습니다.', 'success');
       loadRevenue();
     } catch (err) {
       toast(`저장 실패: ${err.message}`, 'error');
     } finally {
-      confirmBtn.disabled = cancelBtn.disabled = false;
+      btn.disabled = false;
     }
-  }
-
-  amountEl.addEventListener('input', () => { edited = amountEl.value !== ''; });
-  amountEl.addEventListener('change', sync); // 비우면 기본값으로
-  confirmBtn.addEventListener('click', () => {
-    if (!hasNum(amountEl.value)) { toast('실제 매출 금액을 입력해주세요.', 'error'); return; }
-    save(Number(amountEl.value), '매출이 확정되었습니다.');
   });
-  cancelBtn.addEventListener('click', () => save(null, '매출 확정을 취소했습니다.'));
   render();
   return sync;
 }
@@ -1227,6 +1262,10 @@ function wireQuoteCalc(q) {
     }
   });
 
+  const msgsEl = calcEl.querySelector('.quote-msgs');
+  const loadMsgs = () => { if (msgsEl.open) showQuoteMessages(msgsEl.querySelector('.msg-list'), q.id, q.phone); };
+  msgsEl.addEventListener('toggle', loadMsgs);
+
   calcEl.querySelector('.sms-send')?.addEventListener('click', async (e) => {
     const tpl = selectedId ? currentSet().map[selectedId] : null;
     if (tpl?.content.includes('{eta}') && etaModeEl.value === 'manual' && !pickupTimeEl.value.trim()) {
@@ -1252,6 +1291,9 @@ function wireQuoteCalc(q) {
         },
       });
       toast(`${channelLabel}을(를) 전송했습니다.`, 'success');
+      q.messageCount += 1;
+      msgsEl.querySelector('.msg-count').textContent = `${q.messageCount}건`;
+      loadMsgs();
     } catch (err) {
       toast(`전송 실패: ${err.message}`, 'error');
     } finally {

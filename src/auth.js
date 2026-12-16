@@ -5,6 +5,9 @@ import crypto from 'node:crypto';
 import { config } from './config.js';
 import { openDatabase } from './db.js';
 
+// Login lasts this long after the last visit (renewed in /api/me).
+const SESSION_SECONDS = 60 * 60 * 24 * 7;
+
 const SAFE_PATH = /^\/(quote|live|my|admin)(\/|$)|^\/$/;
 
 function deriveSessionKey(secret) {
@@ -15,12 +18,14 @@ export async function registerAuth(app) {
   app.register(secureSession, {
     cookieName: 's3d',
     key: deriveSessionKey(config.sessionSecret),
+    // Checked on the server apart from the cookie's maxAge; defaults to one day.
+    expiry: SESSION_SECONDS,
     cookie: {
       path: '/',
       httpOnly: true,
       secure: config.isProd,
       sameSite: 'lax',
-      maxAge: 60 * 60 * 24 * 7,
+      maxAge: SESSION_SECONDS,
     },
   });
 
