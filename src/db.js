@@ -102,6 +102,12 @@ function migrate(db) {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_smslog_created ON sms_log(created_at DESC);
+
+    -- Revenue from orders that never went through the site, one sum per KST month (YYYY-MM).
+    CREATE TABLE IF NOT EXISTS offsite_revenue (
+      month TEXT PRIMARY KEY,
+      amount INTEGER NOT NULL
+    );
   `);
 
   const existing = db.prepare('SELECT COUNT(*) AS c FROM settings').get();
@@ -140,6 +146,11 @@ function migrate(db) {
   }
   if (!quoteCols.find((c) => c.name === 'comment')) {
     db.exec('ALTER TABLE quotes ADD COLUMN comment TEXT');
+  }
+  // What the order actually brought in (KRW), set when the admin confirms the
+  // sale. NULL means not confirmed, so it counts as no revenue.
+  if (!quoteCols.find((c) => c.name === 'actual_revenue')) {
+    db.exec('ALTER TABLE quotes ADD COLUMN actual_revenue INTEGER');
   }
   // All model files of a quote arranged on shared plate(s) by the slicer
   // worker (src/slicer.js enqueuePlate), and the last time that was printed.

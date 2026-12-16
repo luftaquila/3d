@@ -1,5 +1,6 @@
 import { api, toast, loginRedirect, fmtBytes, fmtDate } from '../api.js';
 import { renderWarningBadge, wireWarningBadges } from '../watertight-badge.js';
+import { loadRevenue, renderRevenue } from './admin-revenue.js';
 
 export async function renderAdmin(host, state) {
   if (!state.session?.authenticated) {
@@ -26,6 +27,7 @@ export async function renderAdmin(host, state) {
   host.innerHTML = `
     <section class="panel" id="settings-panel"></section>
     <section class="panel" id="smslog-panel"></section>
+    <section class="panel" id="revenue-panel"></section>
     <section class="panel" id="quotes-panel"></section>
     <section class="panel" id="members-panel"></section>
   `;
@@ -33,6 +35,7 @@ export async function renderAdmin(host, state) {
   await Promise.all([
     renderSettings(),
     renderSmsLog(),
+    renderRevenue(),
     renderQuotesAdmin(),
     renderMembers(),
   ]);
@@ -749,6 +752,13 @@ function renderQuoteCalc(q) {
       <div class="row" style="justify-content:flex-end;">
         <button class="btn accent calc-save" data-qid="${q.id}" style="padding:4px 12px;font-size:12px;">견적 저장</button>
       </div>
+      <div class="row quote-revenue">
+        <strong class="small">실제 매출</strong>
+        <span class="tag rev-state"></span>
+        <input type="number" step="1" min="0" class="rev-amount" aria-label="실제 매출 (원)">
+        <button class="btn accent rev-confirm" style="padding:4px 12px;font-size:12px;">매출 확정</button>
+        <button class="btn ghost rev-cancel" style="padding:4px 12px;font-size:12px;">확정 취소</button>
+      </div>
       <div class="quote-sms">
         <div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
           <strong class="small">메시지 발송</strong>
@@ -850,6 +860,7 @@ function wireAdminQuote(q) {
         await api(`/api/admin/quotes/${b.dataset.qid}`, { method: 'DELETE' });
         toast('견적이 완전히 삭제되었습니다.', 'success');
         renderQuotesAdmin();
+        loadRevenue();
       } catch (err) { toast(err.message, 'error'); }
     });
   });
@@ -1024,6 +1035,53 @@ function smsCountLabel(value) {
   return `${bytes} B · ${value.length}자 · ${bytes <= 90 ? 'SMS' : 'LMS'}`;
 }
 
+// 실제 매출: '매출 확정'을 눌러야 매출로 집계된다. 확정 전에는 금액 칸이 최종 비용을
+// 따라가고(직접 고치면 멈춤), 반환하는 함수로 최종 비용이 바뀔 때마다 맞춘다.
+function wireRevenue(q, calcEl, finalEl) {
+  const amountEl = calcEl.querySelector('.rev-amount');
+  const stateEl = calcEl.querySelector('.rev-state');
+  const confirmBtn = calcEl.querySelector('.rev-confirm');
+  const cancelBtn = calcEl.querySelector('.rev-cancel');
+  let edited = false;
+
+  function sync() {
+    if (!edited) amountEl.value = numVal(q.actualRevenue ?? finalEl.value);
+  }
+  function render() {
+    const confirmed = hasNum(q.actualRevenue);
+    stateEl.textContent = confirmed ? `${fmtWon(q.actualRevenue)}원 확정` : '미확정';
+    stateEl.classList.toggle('tag-approved', confirmed);
+    stateEl.classList.toggle('tag-unconfirmed', !confirmed);
+    cancelBtn.hidden = !confirmed;
+    sync();
+  }
+  async function save(amount, done) {
+    confirmBtn.disabled = cancelBtn.disabled = true;
+    try {
+      await api(`/api/admin/quotes/${q.id}/revenue`, { method: 'PUT', body: { amount } });
+      q.actualRevenue = amount;
+      edited = false;
+      render();
+      toast(done, 'success');
+      loadRevenue();
+    } catch (err) {
+      toast(`저장 실패: ${err.message}`, 'error');
+    } finally {
+      confirmBtn.disabled = cancelBtn.disabled = false;
+    }
+  }
+
+  amountEl.addEventListener('input', () => { edited = amountEl.value !== ''; });
+  amountEl.addEventListener('change', sync); // 비우면 기본값으로
+  confirmBtn.addEventListener('click', () => {
+    if (!hasNum(amountEl.value)) { toast('실제 매출 금액을 입력해주세요.', 'error'); return; }
+    save(Number(amountEl.value), '매출이 확정되었습니다.');
+  });
+  cancelBtn.addEventListener('click', () => save(null, '매출 확정을 취소했습니다.'));
+  render();
+  return sync;
+}
+
 function wireQuoteCalc(q) {
   const calcEl = document.querySelector(`.quote-calc[data-qid="${q.id}"]`);
   if (!calcEl) return;
@@ -1120,8 +1178,10 @@ function wireQuoteCalc(q) {
       const pct = hasNum(discountEl.value) ? Number(discountEl.value) : 0;
       finalEl.value = String(floor100(rawBasis * (1 - pct / 100)));
     }
+    syncRevenue();
     refreshSms();
   }
+  const syncRevenue = wireRevenue(q, calcEl, finalEl);
 
   // 필라멘트 m 입력 → 비용·최종 자동
   mEl.addEventListener('input', () => {
@@ -1136,7 +1196,7 @@ function wireQuoteCalc(q) {
   });
   // 할인율 편집 → 최종 자동
   discountEl.addEventListener('input', applyFinal);
-  finalEl.addEventListener('input', refreshSms);
+  finalEl.addEventListener('input', () => { syncRevenue(); refreshSms(); });
   // 코멘트 편집 → 본문 {comment} 라이브 재치환. 알림톡은 본문이 read-only라 이
   // 재치환이 유일한 반영 경로(예: 출력 불가 사유). 없으면 사유가 빈칸으로 발송됨.
   commentEl?.addEventListener('input', refreshSms);
@@ -1156,7 +1216,9 @@ function wireQuoteCalc(q) {
     const btn = e.currentTarget;
     btn.disabled = true;
     try {
-      await api(`/api/admin/quotes/${q.id}`, { method: 'PATCH', body: readCalcInputs(calcEl) });
+      const body = readCalcInputs(calcEl);
+      await api(`/api/admin/quotes/${q.id}`, { method: 'PATCH', body });
+      Object.assign(q, body); // 검색/필터로 다시 그릴 때 저장한 값이 나오도록
       toast('견적이 저장되었습니다.', 'success');
     } catch (err) {
       toast(`저장 실패: ${err.message}`, 'error');
