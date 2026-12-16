@@ -4,6 +4,10 @@ import { api, toast } from '../api.js';
 let months = [];   // [{ month: 'YYYY-MM', orders, site, offsite }]
 let year = null;   // 선택한 연도
 
+// 쌓는 순서(아래부터)와 색. 색은 app.css의 .rev-c-*.
+const SERIES = [['site', '사이트'], ['offsite', '사이트 외']];
+const PLOT_H = 180; // .rev-plot 높이(px)
+
 const won = (n) => `${n.toLocaleString('ko-KR')}원`;
 // 축·막대 라벨용: 1만 이상은 만 단위로 줄인다.
 const compact = (n) => (n >= 10000 ? `${(n / 10000).toLocaleString('ko-KR', { maximumFractionDigits: 1 })}만` : n.toLocaleString('ko-KR'));
@@ -108,7 +112,14 @@ function chartHtml(rows) {
   const ticks = ticksFor(max);
   const pct = (v) => (v / ticks.at(-1)) * 100;
   const peak = max > 0 ? rows.find((r) => r.total === max) : null;
+  // 위에서 아래 순으로 그린다. 조각이 너무 얇으면 조각 사이 틈(2px)이 조각을 가리므로 뺀다.
+  const bar = (r) => {
+    const parts = SERIES.filter(([k]) => r[k] > 0).reverse();
+    const gap = parts.length > 1 && parts.every(([k]) => (r[k] / ticks.at(-1)) * PLOT_H >= 4);
+    return `<div class="rev-bar${gap ? ' rev-bar-gap' : ''}" style="height:${pct(r.total)}%">${parts.map(([k]) => `<i class="rev-c-${k}" style="flex-grow:${r[k]}"></i>`).join('')}</div>`;
+  };
   return `
+    <div class="rev-legend">${SERIES.map(([k, name]) => `<span><i class="rev-c-${k}"></i>${name}</span>`).join('')}</div>
     <div class="rev-chart" role="group" aria-label="${year}년 월별 매출">
       <div class="rev-axis" aria-hidden="true">${ticks.map((t) => `<span style="bottom:${pct(t)}%">${compact(t)}</span>`).join('')}</div>
       <div class="rev-plot">
@@ -116,7 +127,7 @@ function chartHtml(rows) {
         <div class="rev-cols">
           ${rows.map((r) => `
             <div class="rev-col" tabindex="0" role="img" aria-label="${r.label} ${won(r.total)}, 사이트 ${won(r.site)}, 사이트 외 ${won(r.offsite)}">
-              ${r.total ? `<div class="rev-bar" style="height:${pct(r.total)}%"></div>` : ''}
+              ${r.total ? bar(r) : ''}
               ${r === peak ? `<span class="rev-cap" style="bottom:${pct(r.total)}%">${compact(r.total)}</span>` : ''}
             </div>`).join('')}
         </div>
@@ -133,11 +144,12 @@ function wireTooltip(chart, rows) {
   chart.querySelectorAll('.rev-col').forEach((col, i) => {
     const r = rows[i];
     const show = () => {
-      tip.innerHTML = `<strong>${won(r.total)}</strong>${r.label} · 사이트 주문 ${r.orders}건<br>사이트 ${won(r.site)}<br>사이트 외 ${won(r.offsite)}`;
+      tip.innerHTML = `<strong>${won(r.total)}</strong>${r.label} · 사이트 주문 ${r.orders}건${[...SERIES].reverse().map(([k, name]) => `<br><i class="rev-key rev-c-${k}"></i>${name} ${won(r[k])}`).join('')}`;
       tip.hidden = false;
-      const half = tip.offsetWidth / 2;
-      const center = col.offsetLeft + col.offsetWidth / 2;
-      tip.style.left = `${Math.min(Math.max(center, half), plot.clientWidth - half)}px`;
+      // 가리킨 막대를 덮지 않게 오른쪽에, 자리가 없으면 왼쪽에 둔다.
+      const right = col.offsetLeft + col.offsetWidth;
+      const fits = right + tip.offsetWidth <= plot.clientWidth;
+      tip.style.left = `${fits ? right : Math.max(0, col.offsetLeft - tip.offsetWidth)}px`;
     };
     const hide = () => { tip.hidden = true; };
     col.addEventListener('pointerenter', show);

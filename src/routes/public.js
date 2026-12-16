@@ -7,6 +7,7 @@ export default async function publicRoutes(app) {
   app.get('/api/me', async (req) => {
     const s = currentSession(req);
     if (!s) return { authenticated: false };
+    req.session.touch(); // every page load asks here, so the login keeps renewing
     return { authenticated: true, email: s.email, isAdmin: s.isAdmin };
   });
 

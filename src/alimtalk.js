@@ -22,7 +22,7 @@ function sign(method, path, timestamp) {
 
 // Authenticated GET against the SENS API gateway. Returns parsed JSON, or null
 // on any error/non-2xx (callers degrade gracefully).
-async function ncpGet(log, path) {
+export async function ncpGet(log, path) {
   const timestamp = String(Date.now());
   try {
     const res = await fetch(`${HOST}${path}`, {
@@ -36,12 +36,12 @@ async function ncpGet(log, path) {
     });
     const text = await res.text().catch(() => '');
     if (!res.ok) {
-      log.warn({ status: res.status }, 'alimtalk template fetch failed');
+      log.warn({ status: res.status }, 'sens fetch failed');
       return null;
     }
     try { return JSON.parse(text); } catch { return null; }
   } catch (err) {
-    log.warn({ err }, 'alimtalk template request error');
+    log.warn({ err }, 'sens fetch error');
     return null;
   }
 }
