@@ -93,7 +93,7 @@ export default async function adminRoutes(app) {
       SELECT q.id, q.phone, q.name, q.status, q.answers_json AS answersJson,
              q.created_at AS createdAt, q.deleted_at AS deletedAt,
              q.filament_g AS filamentG, q.filament_m AS filamentM,
-             q.cost, q.discount, q.final_cost AS finalCost, q.comment,
+             q.cost, q.discount, q.final_cost AS finalCost, q.actual_revenue AS actualRevenue, q.comment,
              q.plate_status AS plateStatus, q.plate_requested_at AS plateRequestedAt, q.plated_at AS platedAt,
              q.plate_json AS plateJson, q.plate_error AS plateError, q.plate_layout AS plateLayout,
              q.plate_print_sent_at AS platePrintSentAt, q.plate_print_sent_json AS platePrintSentJson,
@@ -151,6 +151,7 @@ export default async function adminRoutes(app) {
         cost: q.cost,
         discount: q.discount,
         finalCost: q.finalCost,
+        actualRevenue: q.actualRevenue,
         plate: plateView(q),
         comment: q.comment,
         files: files.filter((f) => f.quoteId === q.id).map((f) => ({
@@ -241,6 +242,22 @@ export default async function adminRoutes(app) {
     return { ok: true };
   });
 
+  // Confirm the sale with the amount actually received; amount null undoes it.
+  app.put('/api/admin/quotes/:id/revenue', {
+    preHandler: [requireAdmin, requireCsrfHeader],
+  }, async (req, reply) => {
+    const { id } = req.params;
+    if (!isUlid(id)) return reply.code(400).send({ error: 'invalid id' });
+    const amount = req.body?.amount;
+    if (amount !== null && (!Number.isSafeInteger(amount) || amount < 0)) {
+      return reply.code(400).send({ error: '금액은 0 이상의 정수여야 합니다.' });
+    }
+    const db = openDatabase();
+    const res = db.prepare('UPDATE quotes SET actual_revenue = ? WHERE id = ?').run(amount, id);
+    if (res.changes === 0) return reply.code(404).send({ error: 'not found' });
+    return { ok: true };
+  });
+
   // Send an admin-composed SMS to the quote's contact number via Naver SENS.
   app.post('/api/admin/quotes/:id/send-sms', {
     preHandler: [requireAdmin, requireCsrfHeader],
@@ -305,14 +322,54 @@ export default async function adminRoutes(app) {
     return { stats: { total, ok, fail: total - ok }, entries };
   });
 
-  // Member list with per-user stats (signup, quote count, revenue from final_cost).
+  // Confirmed revenue per KST month the quote was received in, plus the off-site
+  // sums. Quotes the customer deleted count too: paid ones get deleted after pickup.
+  app.get('/api/admin/revenue', { preHandler: requireAdmin }, async () => {
+    const db = openDatabase();
+    const months = new Map();
+    const at = (month) => {
+      if (!months.has(month)) months.set(month, { month, orders: 0, site: 0, offsite: 0 });
+      return months.get(month);
+    };
+    const site = db.prepare(`
+      SELECT strftime('%Y-%m', created_at / 1000, 'unixepoch', '+9 hours') AS month,
+             COUNT(*) AS orders, SUM(actual_revenue) AS amount
+      FROM quotes WHERE actual_revenue > 0
+      GROUP BY month
+    `).all();
+    for (const r of site) Object.assign(at(r.month), { orders: r.orders, site: r.amount });
+    for (const r of db.prepare('SELECT month, amount FROM offsite_revenue').all()) at(r.month).offsite = r.amount;
+    return { months: [...months.values()].sort((a, b) => a.month.localeCompare(b.month)) };
+  });
+
+  app.put('/api/admin/revenue/offsite/:month', {
+    preHandler: [requireAdmin, requireCsrfHeader],
+  }, async (req, reply) => {
+    const { month } = req.params;
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return reply.code(400).send({ error: 'invalid month' });
+    const amount = Number(req.body?.amount ?? 0);
+    if (!Number.isSafeInteger(amount) || amount < 0) {
+      return reply.code(400).send({ error: '금액은 0 이상의 정수여야 합니다.' });
+    }
+    const db = openDatabase();
+    if (amount === 0) db.prepare('DELETE FROM offsite_revenue WHERE month = ?').run(month);
+    else {
+      db.prepare(`
+        INSERT INTO offsite_revenue (month, amount) VALUES (?, ?)
+        ON CONFLICT(month) DO UPDATE SET amount = excluded.amount
+      `).run(month, amount);
+    }
+    return { ok: true };
+  });
+
+  // Member list with per-user stats (signup, quote count, confirmed revenue).
   app.get('/api/admin/members', { preHandler: requireAdmin }, async () => {
     const db = openDatabase();
     const rows = db.prepare(`
       SELECT u.id, COALESCE(u.withdrawn_email, u.email) AS email, u.name,
              u.created_at AS createdAt, u.withdrawn_at AS withdrawnAt,
              (SELECT COUNT(*) FROM quotes q WHERE q.user_id = u.id AND q.deleted_at IS NULL) AS quoteCount,
-             (SELECT COALESCE(SUM(final_cost), 0) FROM quotes q WHERE q.user_id = u.id AND q.deleted_at IS NULL) AS revenue
+             (SELECT COALESCE(SUM(actual_revenue), 0) FROM quotes q WHERE q.user_id = u.id) AS revenue
       FROM users u
       ORDER BY u.created_at DESC
     `).all();
